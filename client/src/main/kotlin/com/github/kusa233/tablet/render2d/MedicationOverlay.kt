@@ -106,7 +106,8 @@ class MedicationOverlay(private val scene: RoomScene) {
         val p = patient ?: return
         val entry = filtered.getOrNull(selected) ?: return
         val (id, name, dose) = entry
-        p.administerDrug(id, dose)
+        // Boluses go over the network; the server applies them next tick.
+        scene.app.client.administer(p.id.toString(), id, dose)
         givenMessage = "GIVEN: ${name.uppercase().take(18)} ${doseLabel(dose)}"
         givenTimer = 1.6f
     }

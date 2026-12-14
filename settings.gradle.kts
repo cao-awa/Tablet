@@ -4,3 +4,4 @@ plugins {
 rootProject.name = "Tablet"
 
 include("physiology")
+include("client")

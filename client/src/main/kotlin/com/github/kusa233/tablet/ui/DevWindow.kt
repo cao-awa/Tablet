@@ -362,6 +362,7 @@ class DevWindow(private val app: TabletApplication) : ApplicationListener {
     // ---------------------------------------------------------------------
 
     private fun cyclePatient(delta: Int) {
+        if (!app.clientReady) return
         val count = app.patients.size
         if (count == 0) return
         selectedIndex = ((selectedIndex + delta) % count + count) % count
@@ -375,19 +376,22 @@ class DevWindow(private val app: TabletApplication) : ApplicationListener {
     private fun giveBolus() {
         val patient = currentPatient() ?: return
         val drug = drugLibrary.getOrNull(drugIndex) ?: return
-        // Game-scale bolus: 10 mg of the selected drug.
-        patient.administerDrug(drug.id, 10.0)
+        // Game-scale bolus: 10 mg of the selected drug, over the network.
+        runCatching { app.client.administer(patient.id.toString(), drug.id, 10.0) }
     }
 
     private fun refreshContent() {
-        val snap = app.server.snapshot
+        // No run active (main menu): the network client does not exist yet.
+        if (!app.clientReady) {
+            statusLabel.setText("no run - start a game to connect")
+            return
+        }
+        val tick = app.client.latestTick
         val patients = app.patients.all()
         if (selectedIndex >= patients.size) selectedIndex = max(0, patients.size - 1)
 
         statusLabel.setText(
-            "tick: ${snap.tick}   tick time: %.2f ms   patients: ${patients.size}".format(
-                snap.tickDurationNanos / 1_000_000.0
-            )
+            "tick: $tick   patients: ${patients.size}   server: ${app.client.ready}"
         )
 
         val patient = patients.getOrNull(selectedIndex)

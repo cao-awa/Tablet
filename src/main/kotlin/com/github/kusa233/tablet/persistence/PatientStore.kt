@@ -133,9 +133,36 @@ class PatientStore(
                 temp, text, StandardCharsets.UTF_8,
                 StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING
             )
-            Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            moveAtomically(temp, target)
         } finally {
             Files.deleteIfExists(temp)
+        }
+    }
+
+    /**
+     * Move the temp file into place, tolerating concurrent writers of the
+     * same patient (autosave + admit + manual save can overlap): Windows
+     * ATOMIC_MOVE intermittently throws AccessDeniedException when the
+     * destination was just replaced by another thread, so retry, and fall
+     * back to a non-atomic move if the filesystem refuses atomicity.
+     */
+    private fun moveAtomically(temp: Path, target: Path) {
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                return
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+                return
+            } catch (_: java.nio.file.AccessDeniedException) {
+                if (attempt >= 3) {
+                    Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+                    return
+                }
+                Thread.sleep(15L * attempt)
+            }
         }
     }
 }

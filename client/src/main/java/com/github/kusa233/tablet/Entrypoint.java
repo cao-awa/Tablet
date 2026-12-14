@@ -12,10 +12,12 @@ import com.github.kusa233.tablet.core.TabletApplication;
  * remains a stable launch surface.
  */
 public class Entrypoint {
-    public static void main(String[] args) {
+    static void main() {
         Lwjgl3ApplicationConfiguration config = new Lwjgl3ApplicationConfiguration();
         config.setTitle("Tablet — Acute & Critical Care Simulator");
         config.setWindowedMode(1600, 900);
+        // Minimum window size: the HUD and menus lay out for at least this.
+        config.setWindowSizeLimits(1600, 900, -1, -1); // -1 = no maximum
         config.setIdleFPS(60);
         config.useVsync(true);
         config.setForegroundFPS(60);

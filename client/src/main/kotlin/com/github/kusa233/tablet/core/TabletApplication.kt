@@ -12,10 +12,11 @@ import com.badlogic.gdx.graphics.Texture
 import com.badlogic.gdx.graphics.g2d.SpriteBatch
 import com.badlogic.gdx.math.Rectangle
 import com.github.kusa233.tablet.bridge.PhysiologyBridge
+import com.github.kusa233.tablet.net.PatientCodec
+import com.github.kusa233.tablet.net.SimulationClient
 import com.github.kusa233.tablet.persistence.BloodResultStore
 import com.github.kusa233.tablet.persistence.LevelData
 import com.github.kusa233.tablet.persistence.LevelStore
-import com.github.kusa233.tablet.persistence.PatientStore
 import com.github.kusa233.tablet.persistence.SaveSlots
 import com.github.kusa233.tablet.persistence.SettingsStore
 import com.github.kusa233.tablet.persistence.SlotInfo
@@ -24,9 +25,6 @@ import com.github.kusa233.tablet.render2d.PixelFont5x7Batch
 import com.github.kusa233.tablet.render2d.RoomScene
 import com.github.kusa233.tablet.server.Patient
 import com.github.kusa233.tablet.server.PatientManager
-import com.github.kusa233.tablet.server.Poisonings
-import com.github.kusa233.tablet.server.ServerCommand
-import com.github.kusa233.tablet.server.SimulationServer
 import com.github.kusa233.tablet.ui.DevWindow
 import com.github.kusa233.tablet.ui.DevWindowListener
 import kotlinx.coroutines.CoroutineName
@@ -41,6 +39,12 @@ import java.time.format.DateTimeFormatter
 
 /** Top-level application screens. */
 enum class Screen { MENU, LOAD, SETTINGS, GAME }
+
+/**
+ * The in-game ESC pause overlay state (the simulation keeps running its
+ * loop but the server tick loop is paused via the PAUSE command).
+ */
+enum class PauseAction { RESUME, QUIT_TO_MENU }
 
 /**
  * Tablet — a poisoning resuscitation simulator.
@@ -63,7 +67,11 @@ class TabletApplication : ApplicationAdapter() {
         @JvmStatic
         fun shutdown() {
             instance?.let { app ->
-                if (app.gameStarted) app.server.shutdownBlocking()
+                if (app.gameStarted) {
+                    runCatching { app.client.saveAll() }
+                    runCatching { app.client.close() }
+                    app.embedded?.stop()
+                }
             }
         }
     }
@@ -92,13 +100,29 @@ class TabletApplication : ApplicationAdapter() {
     // Game state (initialised when a slot starts)
     // ------------------------------------------------------------------
 
-    private var gameStarted = false
+    /** True once a run is active (embedded server + client are live). */
+    var gameStarted = false
+        private set
+
+    /** True once the network client is usable (roster can be polled). */
+    @Volatile
+    var clientReady = false
+        private set
     private var currentSlot = 0
 
     lateinit var patients: PatientManager
         private set
-    lateinit var server: SimulationServer
+
+    /** Network connection to the simulation server (roster + commands). */
+    lateinit var client: SimulationClient
         private set
+
+    /** The integrated server hosted in this process while a run is active. */
+    private var embedded: EmbeddedSimulationServer? = null
+
+    /** True while the pause menu is open (simulation paused server-side). */
+    private var paused = false
+    private var pauseIndex = 0
     lateinit var batch: SpriteBatch
         private set
     private lateinit var bloodStore: BloodResultStore
@@ -128,6 +152,10 @@ class TabletApplication : ApplicationAdapter() {
     private var white: Texture? = null
     private var wasRightDown = false
     private var wasLeftDown = false
+    /** Menu-side click edge detector (separate from the game world's). */
+    private var wasMenuLeftDown = false
+    /** Game-side ESC edge detector (keyboard auto-repeat would re-toggle). */
+    private var wasGameEscDown = false
 
     // HUD button rectangles (window pixels, y up).
     private var btnAmbulance = Rectangle()
@@ -194,10 +222,16 @@ class TabletApplication : ApplicationAdapter() {
         val slotDir = SaveSlots.slotDir(slotRoot, slot)
         bloodStore = BloodResultStore(slotDir.resolve("blood"))
         levelStore = LevelStore(slotDir.resolve("level.json"))
-        val store = PatientStore(slotDir.resolve("patients"))
 
         patients = PatientManager()
-        server = SimulationServer(patients, store)
+
+        // Start the integrated server in this process; once it has bound a
+        // port (fixed, or ephemeral when the fixed one is busy) connect to it.
+        val embeddedServer = EmbeddedSimulationServer(
+            preferredPort = System.getProperty("tablet.port", "25170").toIntOrNull()
+                ?: com.github.kusa233.tablet.net.NettySimulationServer.DEFAULT_PORT,
+        )
+        embedded = embeddedServer
 
         scene = RoomScene(this)
         scene.layout(Gdx.graphics.width, Gdx.graphics.height)
@@ -205,7 +239,7 @@ class TabletApplication : ApplicationAdapter() {
         // Blood test results: snapshotted once per patient at admission.
         scene.onBloodTestRequested = { patient ->
             uiScope.launch {
-                val result = bloodStore.snapshotIfAbsent(patient, server.tick)
+                val result = bloodStore.snapshotIfAbsent(patient, client.latestTick)
                 scene.bloodOverlay.open(patient, result)
             }
         }
@@ -214,57 +248,95 @@ class TabletApplication : ApplicationAdapter() {
         scene.onMedicationRequested = { patient ->
             scene.medicationOverlay.open(patient)
         }
-        // Dead-patient transport: when the walk-out finishes, drop the
-        // patient from the server roster (the slot keeps their file).
+        // Dead-patient transport: drop the patient from the server roster
+        // over the network; they vanish from the room immediately.
         scene.onTransportComplete = { patient ->
-            server.submit(ServerCommand.RemovePatient(patient.id))
+            client.remove(patient.id.toString())
         }
 
-        uiScope.launch {
-            val level = levelStore.load()
-            val fresh = level.createdAt.isBlank()
-            if (fresh) {
-                // A brand-new slot: stamp its creation time immediately.
-                val stamped = level.copy(createdAt = LocalDateTime.now().toString())
-                currentLevel = stamped
-                levelStore.save(stamped)
-            } else {
-                currentLevel = level
-            }
+        // Boot the integrated server, connect to it (the port is only known
+        // after it binds), then keep the local roster in sync with pushes.
+        Thread {
+            runCatching { embeddedServer.start() }
+                .onFailure { println("[embedded] start failed: $it") }
 
-            if (!fresh) {
-                // Restore the run: only the patients the level marks active
-                // enter the room (up to 5); the rest stay benched.
-                val loaded = runCatching { store.loadAll() }.getOrDefault(emptyList())
-                val activeIds = LevelStore.toUuids(currentLevel.activePatients).toHashSet()
-                val inRoom = if (activeIds.isEmpty()) loaded.take(5) else loaded.filter { it.id in activeIds }
-                inRoom.forEach {
-                    restored.add(it.id)
-                    server.submit(ServerCommand.AddPatient(it))
+            client = SimulationClient("127.0.0.1", embeddedServer.port)
+            clientReady = true
+
+            while (gameStarted && !client.ready) {
+                runCatching {
+                    client.connect()
+                    // HELLO flips `ready` once the server answers.
+                    client.hello()
                 }
-                patientCounter = loaded.size
-                // Park the leftover patients on the bench (not simulated).
-                val benchedIds = (loaded.map { it.id.toString() } -
-                        inRoom.map { it.id.toString() }.toSet()).toMutableList()
-                benchedIds.addAll(currentLevel.benchedPatients.filter { it !in benchedIds })
-                currentLevel = currentLevel.copy(
-                    activePatients = inRoom.map { it.id.toString() },
-                    benchedPatients = benchedIds,
-                )
+                if (!client.ready) Thread.sleep(500)
             }
-            server.start()
-            // Restored patients get their lab snapshot right after load.
-            snapshotLabs()
-            pendingPlayerRestore = currentLevel
+            if (gameStarted) {
+                rosterSyncThread = Thread {
+                    while (gameStarted) {
+                        syncRoster()
+                        try {
+                            Thread.sleep(50)
+                        } catch (_: InterruptedException) {
+                            return@Thread
+                        }
+                    }
+                }.apply {
+                    isDaemon = true
+                    name = "roster-sync"
+                }.also { it.start() }
 
-            // Debug admissions run after the level is ready so the bench
-            // bookkeeping is not overwritten by this coroutine.
-            System.getProperty("tablet.admit")?.toIntOrNull()?.let { n ->
-                repeat(n) { Poisonings.admit(++patientCounter, ::spawnPatient) }
+                // Level bookkeeping runs client-side (slot metadata only).
+                uiScope.launch {
+                    val level = levelStore.load()
+                    val fresh = level.createdAt.isBlank()
+                    currentLevel = if (fresh) {
+                        val stamped = level.copy(createdAt = LocalDateTime.now().toString())
+                        levelStore.save(stamped)
+                        stamped
+                    } else {
+                        level
+                    }
+                    // Restored patients get their lab snapshot right after load.
+                    snapshotLabs()
+                    pendingPlayerRestore = currentLevel
+                }
+
+                // Debug admissions go over the network.
+                System.getProperty("tablet.admit")?.toIntOrNull()?.let { n ->
+                    client.admit(n)
+                }
             }
-        }
+        }.apply {
+            isDaemon = true
+            name = "server-connect"
+        }.start()
 
         openDevWindow()
+    }
+
+    /** Current slot's blood-result store (recreated per run). */
+    private var rosterSyncThread: Thread? = null
+
+    /**
+     * Apply the server's latest roster push to the local manager. Existing
+     * patients are updated in place (state refreshed, identity stable) so
+     * the overlays that hold a patient reference keep seeing live values.
+     */
+    private fun syncRoster() {
+        val incoming = client.latestPatients
+        val seen = HashSet<java.util.UUID>()
+        for (data in incoming) {
+            val fresh = PatientCodec.fromData(data) ?: continue
+            seen.add(fresh.id)
+            val existing = patients.get(fresh.id)
+            if (existing != null) {
+                existing.updateState { fresh.bloodGas }
+            } else {
+                patients.add(fresh)
+            }
+        }
+        patients.all().filter { it.id !in seen }.forEach { patients.remove(it.id) }
     }
 
     private fun openDevWindow() {
@@ -280,38 +352,20 @@ class TabletApplication : ApplicationAdapter() {
         (Gdx.app as Lwjgl3Application).newWindow(DevWindow(this), devConfig)
     }
 
-    /** Create a patient; the tick loop starts advancing it immediately. */
-    fun spawnPatient(name: String, params: PhysiologyBridge.PatientParams): Patient {
-        val patient = Patient.create(name, params)
-        // Count what is already submitted this session (restored + admitted),
-        // because the server drains its queue asynchronously.
-        val activeOrPending = restored.size + admittedThisSession.get()
-        if (activeOrPending >= 5 && patient.id !in restored) {
-            // Room full: this patient is benched. Persist the file and the
-            // level state so they can be swapped in later.
-            admittedThisSession.incrementAndGet()
-            val next = currentLevel.copy(
-                benchedPatients = currentLevel.benchedPatients + patient.id.toString()
-            )
-            currentLevel = next
-            uiScope.launch {
-                server.persistence.saveAll(listOf(patient), 0L)
-                levelStore.save(next)
-                bloodStore.snapshotIfAbsent(patient, 0L)
-            }
-            return patient
-        }
-        admittedThisSession.incrementAndGet()
-        server.submit(ServerCommand.AddPatient(patient))
-        // New admissions get their one-time blood test right away.
-        uiScope.launch { bloodStore.snapshotIfAbsent(patient, 0L) }
-        return patient
+    /**
+     * Admit a new patient via the network (the server generates the arrival
+     * and starts simulating it; the local roster syncs on the next push).
+     * Kept under the legacy name for the DevWindow / ambulance button.
+     */
+    fun spawnPatient(name: String, params: PhysiologyBridge.PatientParams): Patient? {
+        client.admit(1)
+        return patients.all().lastOrNull()
     }
 
     /** Make sure every current patient has a (immutable) lab snapshot. */
     private fun snapshotLabs() {
         uiScope.launch {
-            patients.all().forEach { bloodStore.snapshotIfAbsent(it, server.tick) }
+            patients.all().forEach { bloodStore.snapshotIfAbsent(it, client.latestTick) }
         }
     }
 
@@ -356,6 +410,33 @@ class TabletApplication : ApplicationAdapter() {
     }
 
     private fun renderGame(delta: Float) {
+        // ESC toggles the pause menu (blocked while overlays are open: they
+        // use ESC to close themselves first). A raw edge detector guards
+        // against keyboard auto-repeat: holding ESC would fire repeated
+        // isKeyJustPressed events and re-toggle the menu every ~500 ms,
+        // which read as the pause screen "flashing" open and closed.
+        val escDown = Gdx.input.isKeyPressed(Input.Keys.ESCAPE)
+        val escPressed = escDown && !wasGameEscDown
+        wasGameEscDown = escDown
+        // Consume the key: the pause menu's handleMenuInput reads the SAME
+        // isKeyJustPressed event within this frame and would close the menu
+        // the instant it opens (one-frame flicker).
+        var escConsumed = false
+        if (escPressed) {
+            if (scene.bloodOverlay.isOpen()) scene.bloodOverlay.close()
+            else if (scene.monitorOverlay.isOpen()) scene.monitorOverlay.close()
+            else if (scene.medicationOverlay.isOpen()) scene.medicationOverlay.close()
+            else {
+                togglePause()
+                escConsumed = true
+            }
+        }
+
+        if (paused) {
+            renderPauseMenu(escConsumed)
+            return
+        }
+
         scene.syncPatients(patients.all(), restored)
         scene.update(delta)
         scene.advanceScreens(delta)
@@ -375,7 +456,7 @@ class TabletApplication : ApplicationAdapter() {
         if (bloodDebug && !scene.bloodOverlay.isOpen()) {
             patients.all().firstOrNull()?.let { patient ->
                 uiScope.launch {
-                    val result = bloodStore.snapshotIfAbsent(patient, server.tick)
+                    val result = bloodStore.snapshotIfAbsent(patient, client.latestTick)
                     scene.bloodOverlay.open(patient, result)
                 }
             }
@@ -398,6 +479,88 @@ class TabletApplication : ApplicationAdapter() {
         scene.bloodOverlay.render(batch)
         scene.medicationOverlay.render(batch)
         batch.end()
+    }
+
+    /** Toggle the pause menu; the server simulation freezes while open. */
+    private fun togglePause() {
+        paused = !paused
+        pauseIndex = 0
+        itemRects.clear()
+        client.setPaused(paused)
+    }
+
+    /** The ESC pause menu: RESUME / QUIT TO MENU over the frozen game. */
+    private fun renderPauseMenu(escConsumed: Boolean) {
+        val w = Gdx.graphics.width.toFloat()
+        val h = Gdx.graphics.height.toFloat()
+        itemRects.clear()
+
+        batch.begin()
+        // Draw the frozen game behind a dark veil.
+        scene.render(batch)
+        batch.setColor(0f, 0f, 0f, 0.72f)
+        batch.draw(white ?: run { batch.end(); return }, 0f, 0f, w, h)
+        batch.setColor(1f, 1f, 1f, 1f)
+
+        val title = "PAUSED"
+        drawMenuText(batch, title, w / 2 - menuTextWidth(title, 8f) / 2, h * 0.66f, 8f, Color(0.94f, 0.97f, 0.95f, 1f))
+        drawMenuText(
+            batch, "SIMULATION FROZEN", w / 2 - menuTextWidth("SIMULATION FROZEN", 1.8f) / 2, h * 0.60f, 1.8f,
+            Color(0.55f, 0.66f, 0.58f, 1f)
+        )
+
+        val items: List<Pair<String, () -> Unit>> = listOf(
+            "RESUME" to { togglePause() },
+            "QUIT TO MENU" to { quitToMenu() },
+        )
+        val itemW = w * 0.30f
+        val itemH = 84f
+        var iy = h * 0.46f
+        for ((i, item) in items.withIndex()) {
+            val rect = Rectangle(w / 2 - itemW / 2, iy, itemW, itemH)
+            itemRects.add(rect to item.second)
+            drawMenuItem(rect, item.first, i == pauseIndex, "> ")
+            iy -= itemH + 30f
+        }
+        drawMenuText(
+            batch, "ARROWS SELECT - ENTER CONFIRM - ESC RESUME",
+            w / 2 - menuTextWidth("ARROWS SELECT - ENTER CONFIRM - ESC RESUME", 1.5f) / 2, iy + 10f, 1.5f,
+            Color(0.38f, 0.46f, 0.40f, 1f)
+        )
+        batch.end()
+
+        // ESC while paused only resumes — but not on the same frame the menu
+        // opened (the opening keypress is still "just pressed" this frame
+        // and would close the menu instantly, the one-frame flicker).
+        handleMenuInput(
+            items.size,
+            { idx -> items[idx].second.invoke() },
+            { if (!escConsumed) togglePause() },
+            pauseIndex,
+            { pauseIndex = it },
+        )
+    }
+
+    /**
+     * Leave the run: save everything (server flush + level state), stop the
+     * integrated server (releases the port) and return to the main menu.
+     */
+    private fun quitToMenu() {
+        paused = false
+        runCatching { client.saveAll() }
+        saveLevel()
+        runCatching { client.close() }
+        runCatching { embedded?.stop() }
+        embedded = null
+        patients = PatientManager()
+        restored.clear()
+        admittedThisSession.set(0)
+        clientReady = false
+        // Reset the overlays so the next run starts clean.
+        runCatching { scene.dispose() }
+        screen = Screen.MENU
+        menuIndex = 0
+        itemRects.clear()
     }
 
     // ------------------------------------------------------------------
@@ -471,28 +634,24 @@ class TabletApplication : ApplicationAdapter() {
         }
         if (Gdx.input.isKeyJustPressed(Input.Keys.I) &&
             !scene.bloodOverlay.isOpen() && !scene.monitorOverlay.isOpen() &&
-            !scene.medicationOverlay.isOpen()
+            !scene.medicationOverlay.isOpen() && !paused
         ) {
             scene.tryOpenMedication()
         }
         // T key at a bed: transport a DEAD patient out of the room.
-        if (Gdx.input.isKeyJustPressed(Input.Keys.T) && !scene.medicationOverlay.isOpen()) {
+        if (Gdx.input.isKeyJustPressed(Input.Keys.T) && !scene.medicationOverlay.isOpen() && !paused) {
             scene.transportDeadAtPlayer()
         }
-        // C key at a bed: 360 J defibrillation. Only meaningful while the
-        // patient is in VF (the shock does nothing to a beating heart).
-        if (Gdx.input.isKeyJustPressed(Input.Keys.C) && !scene.medicationOverlay.isOpen()) {
+        // C key at a bed: 360 J defibrillation, sent over the network (only
+        // meaningful while the patient is in VF; the server ignores dead ones).
+        if (Gdx.input.isKeyJustPressed(Input.Keys.C) && !scene.medicationOverlay.isOpen() && !paused) {
             val target = scene.patientAtPlayer()
             if (target != null && target.bloodGas.vfTicks() >= 0) {
-                val shocked = PhysiologyBridge.defibrillate(target.bloodGas, target.params)
-                target.updateState { shocked }
+                client.defibrillate(target.id.toString())
             }
         }
-        if (Gdx.input.isKeyJustPressed(Input.Keys.ESCAPE)) {
-            if (scene.medicationOverlay.isOpen()) scene.medicationOverlay.close()
-            if (scene.bloodOverlay.isOpen()) scene.bloodOverlay.close()
-            if (scene.monitorOverlay.isOpen()) scene.monitorOverlay.close()
-        }
+        // (ESC handling lives in renderGame: overlays close first, otherwise
+        // the pause menu toggles.)
         // Medication computer keys: UP/DOWN navigate, ENTER injects.
         if (scene.medicationOverlay.isOpen()) {
             if (Gdx.input.isKeyJustPressed(Input.Keys.UP)) scene.medicationOverlay.navigate(-1)
@@ -513,9 +672,10 @@ class TabletApplication : ApplicationAdapter() {
         val x = px
         val y = Gdx.graphics.height - py
         if (btnAmbulance.contains(x, y)) {
-            Poisonings.admit(++patientCounter, ::spawnPatient)
+            // Admissions go over the network; the server cycles archetypes.
+            client.admit(1)
         } else if (btnSave.contains(x, y)) {
-            uiScope.launch { server.persistence.saveAll(patients.all(), server.tick) }
+            uiScope.launch { client.saveAll() }
             saveLevel()
         }
     }
@@ -525,19 +685,33 @@ class TabletApplication : ApplicationAdapter() {
     // ------------------------------------------------------------------
 
     /** Menu keyboard/mouse input, shared by all non-game screens. */
-    private fun handleMenuInput(itemCount: Int, onConfirm: (Int) -> Unit, onBack: () -> Unit) {
+    /**
+     * Shared menu keyboard/mouse input. The selection index defaults to
+     * [menuIndex]; other screens (pause) pass their own index + setter.
+     */
+    private fun handleMenuInput(
+        itemCount: Int,
+        onConfirm: (Int) -> Unit,
+        onBack: () -> Unit,
+        selection: Int = menuIndex,
+        setSelection: (Int) -> Unit = { menuIndex = it },
+    ) {
         val leftDown = Gdx.input.isButtonPressed(Input.Buttons.LEFT)
         val up = Gdx.input.isKeyJustPressed(Input.Keys.UP) || Gdx.input.isKeyJustPressed(Input.Keys.W)
         val down = Gdx.input.isKeyJustPressed(Input.Keys.DOWN) || Gdx.input.isKeyJustPressed(Input.Keys.S)
         val confirm = Gdx.input.isKeyJustPressed(Input.Keys.ENTER) || Gdx.input.isKeyJustPressed(Input.Keys.SPACE)
         val back = Gdx.input.isKeyJustPressed(Input.Keys.ESCAPE)
 
-        if (up) menuIndex = (menuIndex - 1 + itemCount) % itemCount
-        if (down) menuIndex = (menuIndex + 1) % itemCount
-        if (confirm && itemCount > 0) onConfirm(menuIndex.coerceIn(0, itemCount - 1))
+        if (up) setSelection((selection - 1 + itemCount) % itemCount)
+        if (down) setSelection((selection + 1) % itemCount)
+        if (confirm && itemCount > 0) onConfirm(selection.coerceIn(0, itemCount - 1))
         if (back) onBack()
 
-        val leftDownNow = leftDown && !wasLeftDown
+        // Click edge detection with a MENU-OWNED edge state: the game world
+        // updates wasLeftDown on its own path, so reusing it here would fire
+        // every frame while the button is held (LOAD SAVE flicker bug).
+        val leftDownNow = leftDown && !wasMenuLeftDown
+        wasMenuLeftDown = leftDown
         if (leftDownNow) {
             for ((rect, action) in itemRects) {
                 val mx = Gdx.input.x.toFloat()
@@ -703,8 +877,10 @@ class TabletApplication : ApplicationAdapter() {
         )
         batch.end()
 
-        // Mouse: left click routes through the rects collected above.
-        val leftNow = Gdx.input.isButtonPressed(Input.Buttons.LEFT) && !wasLeftDown
+        // Mouse: left click routes through the rects collected above, with
+        // the menu-owned edge detector (see handleMenuInput).
+        val leftNow = Gdx.input.isButtonPressed(Input.Buttons.LEFT) && !wasMenuLeftDown
+        wasMenuLeftDown = Gdx.input.isButtonPressed(Input.Buttons.LEFT)
         if (leftNow) {
             val mx = Gdx.input.x.toFloat()
             val my = Gdx.graphics.height - Gdx.input.y.toFloat()

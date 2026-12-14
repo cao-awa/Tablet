@@ -56,6 +56,13 @@ class SimulationServer(
     /** Monotonic tick number (also used for serialization). */
     val tick: Long get() = tickCounter.get()
 
+    /**
+     * When true the loop idles: no commands are applied, no patients step,
+     * and the tick counter freezes (the game client's pause menu sets this).
+     */
+    @Volatile
+    var paused: Boolean = false
+
     /** Non-blocking snapshot for UI polling; updated every tick. */
     @Volatile
     var snapshot: ServerSnapshot = ServerSnapshot(0, 0, 0)
@@ -95,10 +102,12 @@ class SimulationServer(
         while (scope.isActive) {
             // Fixed-rate scheduling: drift-compensated 100 ms period.
             val start = System.nanoTime()
-            try {
-                tickOnce()
-            } catch (t: Throwable) {
-                println("[server] tick $tick failed: $t")
+            if (!paused) {
+                try {
+                    tickOnce()
+                } catch (t: Throwable) {
+                    println("[server] tick $tick failed: $t")
+                }
             }
             val duration = System.nanoTime() - start
             lastTickDuration = duration

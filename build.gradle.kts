@@ -5,8 +5,12 @@ plugins {
     id("com.gradleup.shadow") version "9.0.0"
 }
 
+// The main (root) project is the SIMULATION SERVER + shared domain: the
+// physiology bridge, patient management, persistence and the Netty network
+// layer. No libGDX here — the game client lives in the :client module, which
+// depends on this project.
 application {
-    mainClass.set("com.github.kusa233.tablet.Entrypoint")
+    mainClass.set("com.github.kusa233.tablet.server.ServerEntrypoint")
 }
 
 group = "com.github.kusa233"
@@ -16,17 +20,17 @@ repositories {
     mavenCentral()
 }
 
-val gdxVersion = "1.12.1"
-
 dependencies {
     testImplementation(kotlin("test"))
     // Scala physiology core (pure computation), consumed via the Java bridge.
     implementation(project(":physiology"))
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
-    implementation("com.badlogicgames.gdx:gdx:$gdxVersion")
-    implementation("com.badlogicgames.gdx:gdx-backend-lwjgl3:$gdxVersion")
-    implementation("com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-desktop")
+    // Network transport: the simulation runs in a standalone Netty server
+    // process; the game client talks to it over TCP.
+    implementation("io.netty:netty-handler:4.2.7.Final")
+    implementation("io.netty:netty-transport:4.2.7.Final")
+    implementation("io.netty:netty-codec:4.2.7.Final")
 }
 
 kotlin {
@@ -38,27 +42,24 @@ tasks.withType<JavaCompile>().configureEach {
 }
 
 // ---------------------------------------------------------------------------
-// Shadow JAR: single launchable fat JAR (java -jar Tablet-<version>-all.jar)
+// Shadow JAR: single launchable server fat JAR (java -jar Tablet-server-all.jar)
 // ---------------------------------------------------------------------------
 tasks.shadowJar {
-    archiveBaseName.set("Tablet")
+    archiveBaseName.set("TabletServer")
     archiveClassifier.set("all")
 
     // JVM launcher configuration baked into the JAR manifest.
     manifest {
         attributes(
-            // Entry point (as requested): the Java launcher class.
-            "Main-Class" to "com.github.kusa233.tablet.Entrypoint",
-            "Implementation-Title" to "Tablet",
+            // Entry point: the standalone simulation server launcher.
+            "Main-Class" to "com.github.kusa233.tablet.server.ServerEntrypoint",
+            "Implementation-Title" to "Tablet Server",
             "Implementation-Version" to project.version,
             "Implementation-Vendor" to "com.github.kusa233",
-            // LWJGL 3 native extraction on first launch (reduces startup time).
             "Multi-Release" to true,
-            // JVM options for the launcher: stack size for the UI/GL thread
-            // and UTF-8 everywhere (file IO, filenames, console).
-            "Launcher-JVM-Args" to "-Xss8m -Dfile.encoding=UTF-8 -Dsun.java2d.uiScale=1.0",
-            // Application metadata (readable via getImplementationTitle etc).
-            "Specification-Title" to "Tablet — Acute & Critical Care Simulator",
+            // UTF-8 everywhere (file IO, filenames, console).
+            "Launcher-JVM-Args" to "-Dfile.encoding=UTF-8",
+            "Specification-Title" to "Tablet — Simulation Server",
         )
     }
 
@@ -79,13 +80,9 @@ tasks.shadowJar {
 tasks.jar {
     manifest {
         attributes(
-            "Main-Class" to "com.github.kusa233.tablet.Entrypoint",
-            "Implementation-Title" to "Tablet",
+            "Main-Class" to "com.github.kusa233.tablet.server.ServerEntrypoint",
+            "Implementation-Title" to "Tablet Server",
             "Implementation-Version" to project.version,
         )
     }
-}
-
-tasks.test {
-    useJUnitPlatform()
 }
