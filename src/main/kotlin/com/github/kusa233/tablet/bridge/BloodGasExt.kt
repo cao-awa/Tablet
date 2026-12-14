@@ -1,0 +1,62 @@
+package com.github.kusa233.tablet.bridge
+
+import com.github.kusa233.tablet.bridge.PhysiologyBridge.BloodGas
+
+/**
+ * Kotlin-style `copy` for the Java BloodGas record, so calling sites can
+ * modify single fields immutably just like a data class.
+ */
+fun BloodGas.copy(
+    sodium: Double = this.sodium,
+    chloride: Double = this.chloride,
+    potassium: Double = this.potassium,
+    calcium: Double = this.calcium,
+    magnesium: Double = this.magnesium,
+    bicarbonate: Double = this.bicarbonate,
+    lactate: Double = this.lactate,
+    paCO2: Double = this.paCO2,
+    paO2: Double = this.paO2,
+    carboxyHb: Double = this.carboxyHb,
+    temperature: Double = this.temperature,
+    methemoglobin: Double = this.methemoglobin,
+    plasmaAcidLoad: Double = this.plasmaAcidLoad,
+    acidGenerationRate: Double = this.acidGenerationRate,
+    acidDiffusionRate: Double = this.acidDiffusionRate,
+    co2ProductionRate: Double = this.co2ProductionRate,
+    sodiumInflux: Double = this.sodiumInflux,
+    chlorideInflux: Double = this.chlorideInflux,
+    potassiumInflux: Double = this.potassiumInflux,
+    calciumInflux: Double = this.calciumInflux,
+    magnesiumInflux: Double = this.magnesiumInflux,
+    bicarbonateInflux: Double = this.bicarbonateInflux,
+    fluidRemovalRate: Double = this.fluidRemovalRate,
+    tidalVolume: Double = this.tidalVolume,
+    respRate: Double = this.respRate,
+    fio2: Double = this.fio2,
+    heartRate: Double = this.heartRate,
+    map: Double = this.map,
+    cardiacOutput: Double = this.cardiacOutput,
+    svr: Double = this.svr,
+    urineOutput: Double = this.urineOutput,
+    bloodVolume: Double = this.bloodVolume,
+    myocyteInjury: Double = this.myocyteInjury,
+    plasmaCK: Double = this.plasmaCK,
+    plasmaMyoglobin: Double = this.plasmaMyoglobin,
+    vfTicks: Int = this.vfTicks,
+    sinusLockTicks: Int = this.sinusLockTicks,
+    drugConcentrations: Map<String, Double> = this.drugConcentrations,
+    enzymeInhibition: Map<String, Double> = this.enzymeInhibition,
+    receptorEffects: Map<String, Double> = this.receptorEffects,
+): BloodGas = BloodGas(
+    sodium, chloride, potassium, calcium, magnesium,
+    bicarbonate, lactate, paCO2, paO2, carboxyHb,
+    temperature, methemoglobin, plasmaAcidLoad,
+    acidGenerationRate, acidDiffusionRate, co2ProductionRate,
+    sodiumInflux, chlorideInflux, potassiumInflux, calciumInflux,
+    magnesiumInflux, bicarbonateInflux, fluidRemovalRate,
+    tidalVolume, respRate, fio2,
+    heartRate, map, cardiacOutput, svr, urineOutput, bloodVolume,
+    myocyteInjury, plasmaCK, plasmaMyoglobin,
+    vfTicks, sinusLockTicks,
+    drugConcentrations, enzymeInhibition, receptorEffects,
+)
